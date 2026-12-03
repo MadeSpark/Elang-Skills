@@ -111,6 +111,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -118,6 +119,16 @@ import ec_guard                                             # noqa: E402
 import etool                                                # noqa: E402
 
 EXIT_OK, EXIT_ENV, EXIT_COMPILE, EXIT_DOCTOR = 0, 2, 3, 4
+
+
+class EcompileAbort(Exception):
+    """带退出码的可预期失败；由 main 统一产出最后一份 JSON/文本结果。"""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 SKILL_SCRIPTS = Path(__file__).resolve().parent
 SKILL_ROOT = SKILL_SCRIPTS.parent
 
@@ -389,9 +400,10 @@ def validate_ec(dst: Path, tool: str | None, guard: str | None, work: Path) -> d
     audit = work / "audit"
     p = etool.run(tool, "e2t", dst, audit, "-nosidecar")
     has_txt = (audit / "代码").is_dir() or (audit / "class").is_dir()
-    if not p.ok or not has_txt:
+    if not p.clean or not has_txt:
         return {"ok": False,
-                "error": "门禁3 失败：e2t 反向抽取未产出文本（rc=%s）。坏模块不准交付。\n%s"
+                "error": "门禁3 失败：e2t 反向抽取未干净完成（必须 rc=0、SUCC 且无[错误]；rc=%s）。"
+                         "坏模块不准交付。\n%s"
                          % (p.rc, (p.stderr or p.stdout)[-300:])}
     pm = ec_guard.parse_error_block(p.stdout, p.stderr, rc=p.rc)
     if pm:
@@ -470,10 +482,15 @@ def snapshot_prj(src: Path) -> dict:
             if p.is_file():
                 st = p.stat()
                 snap[p] = (p.read_bytes(), st.st_atime, st.st_mtime)
+            elif os.path.lexists(p):
+                # 目录、断链等异常节点不能被误判成“原本不存在”；否则还原时
+                # 会把用户原有的节点删掉。此类节点一律不改不猜。
+                snap[p] = ("<unreadable>",)
             else:
                 snap[p] = None
         except OSError:
-            snap[p] = None
+            # 存在但读不了：绝不能把它记成“原本不存在”，否则 restore 会删用户文件。
+            snap[p] = ("<unreadable>",)
     return snap
 
 
@@ -483,40 +500,290 @@ def restore_prj(snap: dict) -> list:
     for p, orig in snap.items():
         try:
             if orig is None:
-                if p.exists():                 # 原本没有 ⇒ 是转换时新建的，删掉才算还原
+                if os.path.lexists(p):         # 原本没有 ⇒ 是转换时新建的，删掉才算还原
                     p.unlink()
                     fixed.append(p.name + "（新建已删）")
                 continue
+            if isinstance(orig, tuple) and orig and orig[0] == "<unreadable>":
+                continue                       # 快照失败：此后任何变化都不得猜测或删除
             data, at, mt = orig
+            changed = False
             if p.read_bytes() != data:
                 p.write_bytes(data)
+                changed = True
+            st = p.stat()
+            if st.st_atime != at or st.st_mtime != mt:
                 os.utime(p, (at, mt))
+                changed = True
+            if changed:
                 fixed.append(p.name)
         except OSError:
             pass
     return fixed
 
 
-def t2e_if_dir(src: Path, tool: str | None, work: Path) -> tuple[Path, list]:
-    """文本目录 → .e。返回 (产物路径, 被还原的输入文件名列表)。"""
+def _identity(path: Path) -> str:
+    """路径身份比较：realpath + normcase，绝不用于向用户展示的落盘位置。"""
+    return os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(path))))
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    return _identity(a) == _identity(b)
+
+
+def _decode_qtprj(path: Path) -> dict:
+    raw = path.read_bytes()
+    last = None
+    for enc in ("utf-8-sig", "gbk"):
+        try:
+            data = json.loads(raw.decode(enc))
+        except Exception as exc:                       # noqa: BLE001
+            last = exc
+            continue
+        if not isinstance(data, dict):
+            raise EcompileAbort(EXIT_ENV, "项目文件根节点不是 JSON 对象: %s" % path)
+        return data
+    raise EcompileAbort(EXIT_ENV, "无法解析项目文件 %s: %s" % (path, last))
+
+
+def _sibling_original(src: Path) -> Path | None:
+    """从 <原名>_解包工程 反推同目录的原始 .e；找不到就返回 None。"""
+    suffix = "_解包工程"
+    if not src.is_dir() or not src.name.endswith(suffix):
+        return None
+    stem = src.name[:-len(suffix)]
+    if not stem:
+        return None
+    try:
+        entries = list(src.parent.iterdir())
+    except OSError:
+        return None
+    for p in entries:
+        if p.is_file() and p.suffix.lower() == ".e" and \
+                os.path.normcase(p.stem) == os.path.normcase(stem):
+            # 必须落到真实源 .e 的真实父目录；软链接旁的目录不是模块解析基准。
+            try:
+                return p.resolve(strict=True)
+            except OSError:
+                return None
+    return None
+
+
+def resolve_source_root(src: Path, source_e_arg: str | None) -> tuple[Path, Path, str]:
+    """定位原始 .e 及其目录；任何不确定都 fail closed。
+
+    顺序： .e 输入自身 → --source-e → qtprj 的 Source → 同名 ../<原名>.e。
+    所有生效 .e 都必须落在原始 .e 的**真实同级目录**，否则同级 .ec 会解析失败。
+    """
+    if src.is_file():
+        if source_e_arg:
+            raise EcompileAbort(EXIT_ENV, "--source-e 只能用于文本目录输入，不能与 .e 输入同用")
+        if src.suffix.lower() != ".e":
+            raise EcompileAbort(EXIT_ENV, "输入文件必须是 .e（模块 .ec 请先反编译为文本工程）: %s" % src)
+        return src.parent, src, "input-e"
+
+    if not src.is_dir():
+        raise EcompileAbort(EXIT_ENV, "输入既不是 .e 也不是文本目录: %s" % src)
+
+    if source_e_arg:
+        p = Path(source_e_arg).expanduser().resolve()
+        if not p.is_file():
+            raise EcompileAbort(EXIT_ENV, "--source-e 指向的原始 .e 不存在: %s" % p)
+        if p.suffix.lower() != ".e":
+            raise EcompileAbort(EXIT_ENV, "--source-e 必须是 .e: %s" % p)
+        return p.parent, p, "explicit-source-e"
+
+    found: list[tuple[Path, str, bool]] = []
+    for name in PRJ_NAMES:
+        prj = src / name
+        if not prj.is_file():
+            continue
+        data = _decode_qtprj(prj)
+        raw = data.get("Source")
+        if raw is None:
+            continue
+        if not isinstance(raw, str) or not raw.strip():
+            raise EcompileAbort(EXIT_ENV, "%s 的 Source 不是非空字符串: %r" % (prj, raw))
+        p = (prj.parent / raw.strip()).resolve()
+        exists = p.is_file()
+        if exists and p.suffix.lower() != ".e":
+            raise EcompileAbort(EXIT_ENV, "%s 的 Source 不是 .e: %s" % (prj, p))
+        if not exists:
+            local_code = os.path.normcase(p.name) == os.path.normcase("代码.e") and \
+                _same_path(p.parent, src)
+            if not local_code:
+                raise EcompileAbort(
+                    EXIT_ENV,
+                    "项目文件 %s 指向的 Source 不存在: %s；请先恢复该 .e，"
+                    "或用 --source-e 明确指定原始 .e" % (prj, p))
+        found.append((p, "qtprj:%s" % name, not exists))
+
+    sibling = _sibling_original(src)
+    if sibling is not None:
+        found.append((sibling, "sibling-unpacked", False))
+
+    if not found:
+        raise EcompileAbort(
+            EXIT_ENV,
+            "文本工程无法确定原始 .e 所在目录。请用 --source-e <原始.e> 指定，"
+            "或保持目录名为 <原名>_解包工程 且同目录存在 <原名>.e")
+
+    # qtprj 的 Source=项目内 代码.e 只说明“本工程自己生成 .e”；若同时存在
+    # <原名>_解包工程 的同级原文件，原文件才是模块解析基准。
+    dedup: dict[str, tuple[Path, str, bool]] = {}
+    for p, how, missing in found:
+        key = _identity(p)
+        if key not in dedup:
+            dedup[key] = (p, how, missing)
+        elif dedup[key][2] and not missing:
+            dedup[key] = (p, how, missing)
+    candidates = list(dedup.values())
+    if len(candidates) > 1:
+        local_code = [c for c in candidates
+                  if os.path.normcase(c[0].name) == os.path.normcase("代码.e")
+                  and _same_path(c[0].parent, src)]
+        nonlocal_candidates = [c for c in candidates if c not in local_code]
+        if len(local_code) == 1 and len(nonlocal_candidates) == 1:
+            candidates = nonlocal_candidates
+        else:
+            lines = ["\n  - %s (%s)" % (c[0], c[1]) for c in candidates]
+            raise EcompileAbort(
+                EXIT_ENV,
+                "文本工程存在互相冲突的原始 .e 候选，拒绝猜测：" + "".join(lines)
+                + "\n请用 --source-e 明确指定唯一原始 .e")
+    p, how, missing = candidates[0]
+    if not missing:
+        try:
+            p = p.resolve(strict=True)
+        except OSError as exc:
+            raise EcompileAbort(EXIT_ENV, "无法解析原始 .e 的真实路径: %s: %s" % (p, exc)) from exc
+    if not p.parent.is_dir():
+        raise EcompileAbort(EXIT_ENV, "原始 .e 的目录不存在: %s" % p.parent)
+    return p.parent, p, how
+
+
+def allocate_artifact(source_e: Path, tag: str, reserved: set[str] | None = None) -> Path:
+    """在 source_e 的真实同级目录分配不冲突的 .e 名；绝不创建父目录。"""
+    reserved = reserved if reserved is not None else set()
+    stem, suffix = source_e.stem, source_e.suffix or ".e"
+    for i in range(1, 10000):
+        name = "%s_%s%s%s" % (stem, tag, "" if i == 1 else "_%d" % i, suffix)
+        p = source_e.parent / name
+        key = _identity(p)
+        if not os.path.lexists(p) and key not in reserved and not _same_path(p, source_e):
+            reserved.add(key)
+            return p
+    raise EcompileAbort(EXIT_ENV, "无法为 %s 分配不冲突的临时 .e 名称" % source_e)
+
+
+def ensure_tracked_directories(path: Path,
+                              created: list[Path] | None = None) -> list[Path]:
+    """逐级创建目录，只把本次确实新建的层级记入 created（父在前）。
+
+    失败时也不能丢掉已创建的前缀：调用方会传入自己的列表，即使后面的层级
+    创建失败，也能在 finally 里清掉本次已经建出来的空目录。另一个进程抢先
+    创建的同名目录不属于本次调用，失败时不得删除。
+    """
+    created = created if created is not None else []
+    missing: list[Path] = []
+    p = path
+    while not p.exists():
+        missing.append(p)
+        if p.parent == p:
+            break
+        p = p.parent
+    for d in reversed(missing):
+        try:
+            d.mkdir()
+        except FileExistsError:
+            if not d.is_dir():
+                raise
+            continue
+        created.append(d)
+    return created
+
+
+def remove_created_directories(paths: list[Path]) -> list[tuple[Path, OSError]]:
+    """只删除仍为空的本次新建目录；任何并发内容都原样保留。
+
+    从最深一层开始删；某一层删不掉时，父目录一定也删不掉，直接停止，
+    避免同一个非空原因在警告里重复多次。
+    """
+    failures: list[tuple[Path, OSError]] = []
+    for p in reversed(paths):
+        try:
+            p.rmdir()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            failures.append((p, exc))
+            break
+    return failures
+
+
+def guard_output_path(dst: Path, protected: list[Path]) -> None:
+    for p in protected:
+        if _same_path(dst, p):
+            raise EcompileAbort(
+                EXIT_ENV,
+                "输出路径不得等于原始/生效 .e：%s。请换一个 .exe/.dll 输出路径，"
+                "否则会覆盖源码或破坏同级模块解析" % dst)
+
+
+def t2e_if_dir(src: Path, tool: str | None, dst: Path,
+               source_root: Path) -> tuple[Path, list]:
+    """文本目录 → 原始 .e 同级产物。返回 (产物路径, 被还原的输入文件列表)。"""
     if src.is_file():
         return src, []
     if not (src / "代码").is_dir() and not (src / "class").is_dir():
-        raise SystemExit("输入既不是 .e 也不是文本目录（应含 代码/ 或 class/）: %s" % src)
+        raise EcompileAbort(EXIT_ENV, "输入既不是 .e 也不是文本目录（应含 代码/ 或 class/）: %s" % src)
     if not tool:
-        raise SystemExit("文本目录输入需要 QAQ-ETool。" + etool.NOT_FOUND)
-    dst = work / (src.stem + "_base.e")
+        raise EcompileAbort(EXIT_ENV, "文本目录输入需要 QAQ-ETool。" + etool.NOT_FOUND)
+    if not _same_path(dst.parent, source_root):
+        raise EcompileAbort(
+            EXIT_ENV,
+            "内部错误：t2e 产物不在原始 .e 同级目录（%s ≠ %s）" % (dst.parent, source_root))
+    if not source_root.is_dir():
+        raise EcompileAbort(EXIT_ENV, "原始 .e 所在目录不存在: %s" % source_root)
+    if os.path.lexists(dst):
+        raise EcompileAbort(EXIT_ENV, "t2e 目标已存在，拒绝覆盖: %s" % dst)
     snap = snapshot_prj(src)
-    r = etool.run(tool, "t2e", src, dst)
-    restored = restore_prj(snap)
-    if not r.ok or not dst.is_file():
-        raise SystemExit("t2e 失败: %s\n  %s" % (src, "\n  ".join((r.fatal + r.errors)[:5])
-                                                  or r.tail(300)))
-    # ★ 红线2 门禁：QAQ-ETool 默认宽松组包——绑定不了的语句会写成「未验证代码」，
-    #   照常 SUCC 并落盘，只以 [错误] + 退出码 2 提示。不查就是带着坏代码往下走，立即失败。
-    pm = ec_guard.parse_error_block(r.stdout, r.stderr, rc=r.rc)
-    if pm:
-        raise SystemExit("t2e 未能完整转换（红线2 门禁）: %s" % pm)
+    restored: list = []
+    candidate = dst.parent / ("%s.ecompile-%s.e" % (dst.stem, uuid.uuid4().hex))
+    if os.path.lexists(candidate):
+        raise EcompileAbort(EXIT_ENV, "内部错误：t2e 候选名冲突: %s" % candidate)
+    try:
+        try:
+            r = etool.run(tool, "t2e", src, candidate)
+        except SystemExit as exc:
+            raise EcompileAbort(EXIT_ENV, "t2e 无法执行: %s" % exc) from exc
+        # t2e 成功契约：退出码 0、stdout 有 SUCC、stderr 无 [错误]；
+        # rc=2 的“已产出但未验证”同样禁止继续编译。
+        if not r.clean or not candidate.is_file():
+            detail = "\n  ".join((r.fatal + r.errors)[:5]) or r.tail(300)
+            raise EcompileAbort(
+                EXIT_ENV,
+                "t2e 未干净完成（要求 rc=0、SUCC、无[错误]）: %s\n  %s" % (src, detail))
+        # ★ 红线2 门禁：QAQ-ETool 默认宽松组包——绑定不了的语句会写成「未验证代码」，
+        #   照常 SUCC 并落盘，只以 [错误] + 退出码 2 提示。不查就是带着坏代码往下走，立即失败。
+        pm = ec_guard.parse_error_block(r.stdout, r.stderr, rc=r.rc)
+        if pm:
+            raise EcompileAbort(EXIT_ENV, "t2e 未能完整转换（红线2 门禁）: %s" % pm)
+        # 候选通过全部门禁后才落到最终路径；期间目标被其他进程创建则失败，
+        # 不覆盖用户文件，也不留下半成品目标。
+        if os.path.lexists(dst):
+            raise EcompileAbort(EXIT_ENV, "t2e 期间目标被其他进程创建，拒绝覆盖: %s" % dst)
+        try:
+            os.rename(candidate, dst)
+        except OSError as exc:
+            raise EcompileAbort(EXIT_ENV, "t2e 无法落到最终路径 %s: %s" % (dst, exc)) from exc
+    finally:
+        try:
+            if os.path.lexists(candidate):
+                candidate.unlink()
+        except OSError:
+            pass
+        restored = restore_prj(snap)
     return dst, restored
 
 
@@ -660,6 +927,7 @@ def stamp_version_info(dst: Path, args, src: Path, tool, work: Path) -> dict:
 
 
 def main() -> int:
+    """统一主流程：所有可预期失败都落到同一份结果，并在 finally 做当前产物清理。"""
     _harden_stdout()
     ap = argparse.ArgumentParser(
         epilog=RED_LINES, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -667,9 +935,12 @@ def main() -> int:
     ap.add_argument("dst", nargs="?", help="输出 .exe / .dll（--check 时可省略）")
     ap.add_argument("--check", action="store_true",
                     help="语法兜底检查：不要产物，只判源码能否通过编译器的语法/语义静态检查")
+    ap.add_argument("--source-e",
+                    help="文本工程对应的原始 .e；用于把生效 .e 放回原始源码同级目录，"
+                         "保证同级 .ec 模块可解析（.e 输入时禁止使用）")
     ap.add_argument("--direct", action="store_true",
                     help="直接编译输入 .e，跳过 mkcage 的 e2t→t2e 回写。"
-                         "适用于已有临时 FNE 投放能力且不能承受源码转换的工程。")
+                         "文本目录仍会先用 t2e 生成同级 _base.e。")
     ap.add_argument("--guard", help="交付门禁的关键语句清单（ec_guard 格式）。"
                                     "传给 mkcage 做 _ai.e 回读，也用于最终 .ec 的反向抽取验证")
     ap.add_argument("--ecom-validate", action=argparse.BooleanOptionalAction, default=True,
@@ -718,7 +989,8 @@ def main() -> int:
     ap.add_argument("--echeck", help="流程分支门禁 echeck.py（默认同级技能 elang-ai-coding/scripts "
                                     "→ ~/.agents/skills → ~/.dsh/skills；找不到就不允许编译）")
     ap.add_argument("--timeout", type=float, default=300.0, help="编译等待秒数（默认 300）")
-    ap.add_argument("--workdir", help="工作目录（默认临时目录，保留加壳副本与日志）")
+    ap.add_argument("--workdir", help="工作目录（默认临时目录，仅放日志/事件/文本探针；"
+                                     "生效 .e 永远放在原始 .e 同级目录）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     ap.add_argument("--doctor", action="store_true", help="环境自检")
@@ -727,134 +999,200 @@ def main() -> int:
     if args.doctor:
         return doctor(args)
 
-    result: dict[str, object] = {"ok": False, "kind": args.kind,
-                                 "check": True if args.check else None,
-                                 "fast": True if (args.check and args.fast) else None}
-    mkcage = find_tool("mkcage.py", "elang-debug" + os.sep + "scripts")
-    elaunch = find_tool("elaunch.py", "elang-debug" + os.sep + "scripts")
-    fne = Path(args.fne) if args.fne else find_tool(
-        "elang_addin.fne", "elang-debug" + os.sep + "assets")
-    elang = find_elang_dir(args.home)
-    echeck = find_echeck(args.echeck)
+    result: dict = {
+        "ok": False,
+        "kind": args.kind,
+        "check": True if args.check else None,
+        "fast": True if (args.check and args.fast) else None,
+        "sourceRoot": None,
+        "sourceE": None,
+        "generatedArtifacts": [],
+    }
+    cleanup_warnings: list[str] = []
+    generated: list[Path] = []
+    created_paths: set[str] = set()
+    created_artifact_paths: list[Path] = []
 
-    missing = []
-    if not mkcage and not args.direct:
-        missing.append("mkcage.py（elang-debug 技能 scripts/）")
-    if not elaunch:
-        missing.append("elaunch.py（elang-debug 技能 scripts/）")
-    if not fne:
-        missing.append("elang_addin.fne（elang-debug 技能 assets/）")
-    if not elang:
-        missing.append("易语言安装目录（--home / ELANG_HOME / 注册表）")
-    if not echeck:
-        missing.append("echeck.py（elang-ai-coding 技能 scripts/，流程分支硬门禁）")
-    if missing:
-        result["error"] = "缺少依赖: " + "; ".join(missing)
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False))
-        out(str(result["error"]))
-        return EXIT_ENV
+    def remember_created(p: Path) -> None:
+        key = _identity(p)
+        if key not in created_paths:
+            created_paths.add(key)
+            created_artifact_paths.append(p)
 
-    if not args.src or (not args.dst and not args.check):
-        out("用法: ecompile.py <输入.e|文本目录> <输出.exe|dll> [--kind …] | "
-            "<输入> --check | --doctor")
-        return EXIT_ENV
+    dst: Path | None = None
+    candidate_dir: Path | None = None
+    candidate: Path | None = None
+    output_dir: Path | None = None
+    created_output_dirs: list[Path] = []
+    work: Path | None = None
+    rcx_before: set[str] = set()
+    old_dst_existed = False
+    caught_code: int | None = None
 
-    src = Path(args.src).resolve()
-    if not src.exists():
-        result["error"] = "输入不存在: %s" % src
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False))
-        out(str(result["error"]))
-        return EXIT_ENV
-
-    try:
-        tool = find_etool(args.etool)
-    except SystemExit as e:
-        result["error"] = str(e)
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False))
-        out(str(result["error"]))
-        return EXIT_ENV
-    if src.is_dir() and not tool:
-        result["error"] = "文本目录输入需要 QAQ-ETool。" + etool.NOT_FOUND
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False))
-        out(str(result["error"]))
-        return EXIT_ENV
-
-    dst = Path(args.dst).resolve() if args.dst else None
-    work = Path(args.workdir).resolve() if args.workdir \
-        else Path(tempfile.mkdtemp(prefix="ecompile_"))
-    work.mkdir(parents=True, exist_ok=True)
-
-    # ★ 编译前流程分支硬门禁（2026-10-24）：先跑 echeck --branch-only。
-    #   只由流程分支决定是否放行；任何一条流程分支错误都拒绝启动编译器。
-    #   门禁用独立临时目录，避免影响正式编译工作目录的保留/清理规则。
-    gate_work = work / "branch_gate"
-    shutil.rmtree(gate_work, ignore_errors=True)
-    gate_work.mkdir(parents=True, exist_ok=True)
-    try:
-        gate = branch_gate(src, tool, gate_work, echeck)
-    finally:
-        shutil.rmtree(gate_work, ignore_errors=True)
-    result["branchGate"] = gate
-    if not gate.get("ok"):
-        result["error"] = str(gate.get("error") or "流程分支门禁未过（不解决不允许编译）")
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False))
-        out(str(result["error"]))
-        if not args.workdir:
-            shutil.rmtree(work, ignore_errors=True)
-        return EXIT_COMPILE
-
-    # 旧产物必须在门禁通过后才能清掉：门禁失败时不能把用户已有的成品删掉。
-    if dst is not None:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if dst.exists():
-            dst.unlink()                    # 旧产物必须清掉，否则会误判成功
-    # 易语言静态编译器会在**输出目录**里留下 0 字节的 RCX*.tmp 占位文件。发布区里冒出
-    # 这些文件纯属污染（用户会问「哪来这么多 tmp」），所以记下编译前已有的，编译后只删
-    # 本次新出现的，别的一概不碰。
-    rcx_before: set = set()
-    if dst is not None and dst.parent.is_dir():
-        rcx_before = {p.name for p in dst.parent.glob("RCX*.tmp")}
-
-    # ★ 修复（2026-10-09）：finally 里引用的 check_out_made / expect_out 从未被赋值，
-    #   于是**每一次**调用都会在 finally 抛 NameError("name 'check_out_made' is not
-    #   defined")——不仅失败被掩盖，连编译成功的 JSON 结果也一并被吞掉，调用方只能看到
-    #   一段 traceback。--check 的占位产物本来就由 elaunch 自己创建并清理
-    #   （elaunch.py: check_out_made 903-906 / safe_remove 1207-1208），ecompile 这侧
-    #   无需再删；这里显式初始化，让该分支退化为空操作。
-    check_out_made = False
-    expect_out = None
+    def add_warning(msg) -> None:
+        if msg is None:
+            return
+        if isinstance(msg, (list, tuple, set)):
+            for item in msg:
+                add_warning(item)
+            return
+        text = str(msg).strip()
+        if text and text not in cleanup_warnings:
+            cleanup_warnings.append(text)
 
     try:
-        # 1) 文本目录 → .e（t2e_if_dir 内部对 `项目.qtprj` 快照还原）
-        base_e, restored = t2e_if_dir(src, tool, work)
-        if restored:
-            result["inputRestored"] = restored
-        # 2) 默认加壳声明宿主库；--direct 时由 elaunch 临时投放 FNE 后直接编译原 .e。
+        if not args.src or (not args.dst and not args.check):
+            raise EcompileAbort(
+                EXIT_ENV,
+                "用法: ecompile.py <输入.e|文本目录> <输出.exe|dll> [--kind …] | "
+                "<输入> --check | --doctor")
+
+        src = Path(args.src).resolve()
+        if not src.exists():
+            raise EcompileAbort(EXIT_ENV, "输入不存在: %s" % src)
+        if args.source_e and src.is_file():
+            raise EcompileAbort(EXIT_ENV, "--source-e 只能用于文本目录输入，不能与 .e 输入同用")
+        if src.is_file() and src.suffix.lower() != ".e":
+            raise EcompileAbort(EXIT_ENV, "输入文件必须是 .e: %s" % src)
+
+        try:
+            tool = find_etool(args.etool)
+        except SystemExit as exc:
+            raise EcompileAbort(EXIT_ENV, str(exc)) from exc
+        if src.is_dir() and not tool:
+            raise EcompileAbort(EXIT_ENV, "文本目录输入需要 QAQ-ETool。" + etool.NOT_FOUND)
+
+        source_root, source_e, source_mode = resolve_source_root(src, args.source_e)
+        result["sourceRoot"] = str(source_root)
+        result["sourceE"] = str(source_e)
+        result["sourceMode"] = source_mode
+
+        mkcage = find_tool("mkcage.py", "elang-debug" + os.sep + "scripts")
+        elaunch = find_tool("elaunch.py", "elang-debug" + os.sep + "scripts")
+        if args.fne:
+            fne = Path(args.fne).expanduser().resolve()
+        else:
+            fne = find_tool("elang_addin.fne", "elang-debug" + os.sep + "assets")
+        elang = find_elang_dir(args.home)
+        echeck = find_echeck(args.echeck)
+
+        missing = []
+        if not mkcage and not args.direct:
+            missing.append("mkcage.py（elang-debug 技能 scripts/）")
+        if not elaunch:
+            missing.append("elaunch.py（elang-debug 技能 scripts/）")
+        if not fne or not Path(fne).is_file():
+            missing.append("elang_addin.fne（elang-debug 技能 assets/）")
+        if not elang:
+            missing.append("易语言安装目录（--home / ELANG_HOME / 注册表）")
+        if not echeck:
+            missing.append("echeck.py（elang-ai-coding 技能 scripts/，流程分支硬门禁）")
+        if missing:
+            raise EcompileAbort(EXIT_ENV, "缺少依赖: " + "; ".join(missing))
+
+        dst = Path(args.dst).resolve() if args.dst else None
+
+        # 生效 .e 一律在原始 .e 的同级目录分配；不使用 %TEMP%、不创建源目录。
+        reserved = {_identity(source_e)}
+        if src.is_file():
+            base_e = source_e
+        elif source_e.is_file():
+            base_e = allocate_artifact(source_e, "base", reserved)
+            generated.append(base_e)
+        else:
+            # 文本工程自己声明了项目内 代码.e，且没有对应的原始文件；允许 t2e
+            # 直接生成这个路径，但仍然必须位于项目（原始源码）同级边界内。
+            if os.path.normcase(source_e.name) != os.path.normcase("代码.e") or \
+                    not _same_path(source_e.parent, source_root):
+                raise EcompileAbort(
+                    EXIT_ENV,
+                    "找不到原始 .e，且文本工程的 Source 不是项目内 代码.e: %s" % source_e)
+            base_e = source_e
+            generated.append(base_e)
+
         if args.direct:
             ai_e = base_e
             result["direct"] = True
         else:
-            ai_e = work / (base_e.stem + "_ai.e")
+            ai_e = allocate_artifact(base_e, "ai", reserved)
+            generated.append(ai_e)
+
+        if dst is not None and not args.check:
+            guard_output_path(dst, [source_e, base_e, ai_e])
+            old_dst_existed = os.path.lexists(dst)
+
+        # 显式 --workdir 只是父目录：每次仍在其中创建唯一子目录，绝不
+        # rmtree 用户指定的目录本身，也不让 branch_gate 撞到已有文件。
+        try:
+            if args.workdir:
+                work_parent = Path(args.workdir).resolve()
+                work_parent.mkdir(parents=True, exist_ok=True)
+                work = Path(tempfile.mkdtemp(prefix="ecompile_", dir=str(work_parent)))
+            else:
+                work = Path(tempfile.mkdtemp(prefix="ecompile_"))
+        except OSError as exc:
+            raise EcompileAbort(EXIT_ENV, "无法创建工作目录 %s: %s" %
+                                (args.workdir or "<系统临时目录>", exc)) from exc
+
+        # ★ 流程分支硬门禁：只拆文本到 work，绝不把生效 .e 放进临时目录。
+        gate_work = work / "branch_gate"
+        shutil.rmtree(gate_work, ignore_errors=True)
+        gate_work.mkdir(parents=True, exist_ok=True)
+        try:
+            gate = branch_gate(src, tool, gate_work, echeck)
+        except SystemExit as exc:
+            raise EcompileAbort(EXIT_COMPILE, str(exc)) from exc
+        finally:
+            shutil.rmtree(gate_work, ignore_errors=True)
+        result["branchGate"] = gate
+        if not gate.get("ok"):
+            result["error"] = str(gate.get("error") or "流程分支门禁未过（不解决不允许编译）")
+            raise EcompileAbort(EXIT_COMPILE, str(result["error"]))
+
+        # 文本目录 → 原始 .e 同级的 _base.e（或项目自带的 代码.e）。
+        if src.is_dir():
+            base_e, restored = t2e_if_dir(src, tool, base_e, source_root)
+            # 只有 t2e_if_dir 成功返回时才认定最终 .e 是本次产物。失败/竞态路径
+            # 里若同名文件由其他进程创建，绝不能登记为可清理对象。
+            if os.path.lexists(base_e):
+                remember_created(base_e)
+            if restored:
+                result["inputRestored"] = restored
+            if not base_e.is_file():
+                raise EcompileAbort(EXIT_ENV, "t2e 未产出 .e: %s" % base_e)
+
+        # 默认加壳声明宿主库；--direct 时直接把原始/文本产物交给 elaunch。
+        if not args.direct:
+            if not base_e.is_file():
+                raise EcompileAbort(EXIT_ENV, "加壳输入 .e 不存在: %s" % base_e)
+            if os.path.lexists(ai_e):
+                raise EcompileAbort(
+                    EXIT_ENV,
+                    "加壳输出被其他进程抢先创建，拒绝覆盖: %s；请重试" % ai_e)
             mc_cmd = [sys.executable, str(mkcage), str(base_e), str(ai_e),
                       "--fne", str(fne), "--json"]
             if args.guard:
                 mc_cmd += ["--guard", args.guard]
-            r = subprocess.run(mc_cmd, capture_output=True)
-            d = json.loads((r.stdout or b"{}").decode("utf-8", "replace"))
-            if not d.get("ok"):
-                result["error"] = "加壳失败: %s" % (d.get("error") or r.stderr[:300])
-                if args.json:
-                    print(json.dumps(result, ensure_ascii=False))
-                out(str(result["error"]))
-                return EXIT_ENV
+            try:
+                r = subprocess.run(mc_cmd, capture_output=True)
+            except OSError as exc:
+                raise EcompileAbort(EXIT_ENV, "无法启动 mkcage: %s" % exc) from exc
+            try:
+                d = json.loads((r.stdout or b"{}").decode("utf-8", "replace"))
+            except ValueError:
+                d = {}
+            if not isinstance(d, dict) or not d.get("ok") or not ai_e.is_file():
+                detail = d.get("error") if isinstance(d, dict) else None
+                detail = detail or r.stderr.decode("utf-8", "replace")[-300:]
+                raise EcompileAbort(EXIT_ENV, "加壳失败: %s" % detail)
+            # 仅在 mkcage 明确报告成功后才登记产物。失败期间若最终路径
+            # 被其他进程抢先创建，该文件不属于本次调用，绝不能清理。
+            remember_created(ai_e)
             if d.get("guard"):
                 result["cageGuard"] = d["guard"]
-        # 3) 无头编译 / 语法兜底检查
+
+        # 编译候选必须放在最终输出旁边的唯一目录，保持文件名不变（.ec 内部模块名
+        # 校验依赖文件名），直到所有门禁通过后才原子替换最终 dst。
         cmd = [sys.executable, str(elaunch), str(ai_e),
                "--timeout", str(args.timeout), "--fne", str(fne),
                "--home", str(elang), "--json"]
@@ -866,45 +1204,50 @@ def main() -> int:
             cmd += ["--headless", args.headless]
         elif args.isolation in (None, "desktop") and \
                 os.environ.get("ELANG_AI_ISOLATION", "desktop").strip().lower() in ("", "desktop"):
-            pass                         # 隐藏桌面里本来就没有可见窗口，不需要窗口守护
+            pass
         else:
-            # ★ 修复（2026-10-09，用户实测点名）：此前这里什么都不传，落到 elaunch 的
-            #   「编译模式默认 off」⇒ IDE 窗口全程可见，用户看得见它自动编译、自动填
-            #   保存框再关闭 —— 与本技能「无头行为（默认）」的承诺直接矛盾。
-            #   elaunch 的设计约定是「无头编译须由调用方显式声明」，那就在唯一调用方
-            #   这里显式声明 hide；要看界面排障时 --visible / --headless off 仍然可用。
             cmd += ["--headless", "hide"]
-        if args.check and args.fast:
-            # 快速模式：官方 FN_PRE_COMPILE（毫秒级）。**不充分**，见 docstring。
-            # 必须显式给种类 —— elaunch 的 --check 默认走的是权威真编译路径。
-            cmd += ["--check", "--compile", "precompile"]
-        elif args.check:
-            # 权威模式：真编译，用「编译器来要产物路径 ⇒ 静态检查已过」当判据，
-            # 保存框由宿主库自动取消（等于用户在看到保存框时点"取消"）。
-            cmd += ["--check", "--compile", args.kind]
+
+        if args.check:
+            if args.fast:
+                cmd += ["--check", "--compile", "precompile"]
+            else:
+                cmd += ["--check", "--compile", args.kind]
         else:
-            cmd += ["--compile", args.kind, "--expect-out", str(dst)]
-        r = subprocess.run(cmd, capture_output=True)
+            assert dst is not None
+            output_dir = dst.parent
+            try:
+                # 传入外部列表：即使逐级建目录在中途失败，已建出的空前缀
+                # 仍会在 finally 里被清理，不会残留半截输出树。
+                ensure_tracked_directories(output_dir, created_output_dirs)
+                candidate_dir = Path(tempfile.mkdtemp(
+                    prefix=".ecompile_out_", dir=str(output_dir)))
+            except OSError as exc:
+                raise EcompileAbort(EXIT_ENV, "无法创建输出候选目录 %s: %s" % (output_dir, exc)) from exc
+            candidate = candidate_dir / dst.name
+            rcx_before = {p.name for p in output_dir.glob("RCX*.tmp")}
+            cmd += ["--compile", args.kind, "--expect-out", str(candidate)]
+
+        try:
+            r = subprocess.run(cmd, capture_output=True)
+        except OSError as exc:
+            raise EcompileAbort(EXIT_COMPILE, "无法启动 elaunch: %s" % exc) from exc
         try:
             d = json.loads((r.stdout or b"{}").decode("utf-8", "replace"))
         except ValueError:
             d = {}
-        if not d:
-            result["error"] = "elaunch 未返回 JSON（stderr 尾部: %s）" % \
-                r.stderr.decode("utf-8", "replace")[-400:]
-            if args.json:
-                print(json.dumps(result, ensure_ascii=False))
-            out(str(result["error"]))
-            return EXIT_COMPILE
+        if not isinstance(d, dict) or not d:
+            raise EcompileAbort(
+                EXIT_COMPILE,
+                "elaunch 未返回 JSON（stderr 尾部: %s）" %
+                r.stderr.decode("utf-8", "replace")[-400:])
+
         result["status"] = d.get("status")
-        result["cleanupWarning"] = d.get("cleanupWarning")
+        add_warning(d.get("cleanupWarning"))
         result["logFile"] = d.get("logFile")
         result["logUtf8"] = d.get("logUtf8")
         result["errors"] = d.get("errors")
         result["errorTail"] = d.get("errorTail")
-        # 事件通道（2026-10-03 起）：编译/运行期的致命报错可能走 MessageBox
-        # （如「无法找到启动子程序」），面板一个字都没有。elaunch 会 tail 宿主库
-        # 事件文件并把弹窗原文带回 —— 这里原样透传给调用方（AI）。
         result["dialogBlocked"] = d.get("dialogBlocked")
         result["eventsFile"] = d.get("eventsFile")
         result["eventsTail"] = d.get("eventsTail")
@@ -913,10 +1256,9 @@ def main() -> int:
         result["eExitCode"] = d.get("eExitCode")
         result["headless"] = d.get("headless")
         result["isolation"] = d.get("isolation")
-        # 双向 IPC（2026-10-29 起）：elaunch 会建命名管道并把弹窗决策交给 Python，
-        # 这里原样透传桥的统计，编译侧也能看出「弹窗是宿主自己答的，还是桥答的」。
         if d.get("ipc") is not None:
             result["ipc"] = d.get("ipc")
+
         if args.check:
             result["syntaxOk"] = bool(d.get("syntaxOk"))
             result["ok"] = bool(d.get("ok"))
@@ -926,7 +1268,6 @@ def main() -> int:
                 if errs:
                     result["error"] = "语法检查未通过：%s" % errs[0]
                 elif dlg.get("msg") or dlg.get("title"):
-                    # 错误弹窗（面板没有错误行时，原文只在弹窗里）
                     result["error"] = ("语法检查未通过，IDE 弹窗报错：%s %s" % (
                         dlg.get("title") or "", dlg.get("msg") or "")).strip()
                 elif d.get("status") == "timeout":
@@ -934,49 +1275,48 @@ def main() -> int:
                                        "结论未知（**不能当通过**）")
                 else:
                     result["error"] = "语法检查未能完成（status=%s）" % d.get("status")
-                    if d.get("error"):      # elaunch 前置条件失败时的原因（别吞掉）
+                    if d.get("error"):
                         result["error"] += "：%s" % d["error"]
-        elif d.get("ok") and dst.is_file() and dst.stat().st_size > 0:
+                raise EcompileAbort(EXIT_COMPILE, str(result["error"]))
+        else:
+            assert dst is not None and candidate is not None
+            if not d.get("ok"):
+                dlg = d.get("dialogBlocked") or {}
+                if dlg.get("msg") or dlg.get("title"):
+                    result["error"] = ("编译被错误弹窗阻断（status=%s）：%s %s" % (
+                        d.get("status"), dlg.get("title") or "",
+                        dlg.get("msg") or "")).strip()
+                else:
+                    result["error"] = "编译未产出（status=%s）" % d.get("status")
+                if d.get("error"):
+                    result["error"] += "：%s" % d["error"]
+                raise EcompileAbort(EXIT_COMPILE, str(result["error"]))
+            if not candidate.is_file() or candidate.stat().st_size <= 0:
+                raise EcompileAbort(EXIT_COMPILE, "编译报告成功但候选产物不存在或为空: %s" % candidate)
+
             result["ok"] = True
-            result["output"] = str(dst)
-            result["outputSize"] = dst.stat().st_size
-            # ★ 发布门禁（2026-10-09 新增）：编译成功 ≠ 发布就绪。
-            #   产物「软件信息全空」在旧判据下完全不可见，必须单独验一遍版本资源。
-            if dst.suffix.lower() in (".exe", ".dll", ".ocx", ".scr", ".cpl"):
-                # 免打包/易包工程的无头编译不带 RT_VERSION（改源码无解），需要就先补写。
+            # 版本资源门禁只在候选上执行；失败只删候选，绝不碰已有 dst。
+            if candidate.suffix.lower() in (".exe", ".dll", ".ocx", ".scr", ".cpl"):
                 if args.stamp_version_info:
-                    st = stamp_version_info(dst, args, src, tool, work)
+                    st = stamp_version_info(candidate, args, src, tool, work)
                     result["versionInfoStamped"] = st
                     if not st.get("ok"):
                         result["ok"] = False
                         result["error"] = "版本资源补写失败：%s" % st.get("error")
-                        result["candidateDeleted"] = True
-                        try:
-                            dst.unlink()
-                        except OSError:
-                            result["candidateDeleted"] = False
                 if result["ok"]:
-                    vg = version_resource_gate(dst, args, src, tool, work)
+                    vg = version_resource_gate(candidate, args, src, tool, work)
                     result["versionInfo"] = vg
                     if not vg.get("ok"):
                         reasons = list(vg.get("missing") or []) + list(vg.get("mismatch") or [])
                         result["ok"] = False
                         result["error"] = (
-                            "版本资源门禁未过（产物已删除，绝不发布「软件信息全空」的成品）："
+                            "版本资源门禁未过（候选已删除，绝不发布「软件信息全空」的成品）："
                             + "；".join(reasons or [vg.get("error") or "未知原因"])
                             + "。若该工程是免打包/易包工程（产物内嵌 E2EE_IDR_DLL），"
                               "无头编译本来就不写版本资源，请加 --stamp-version-info 补写")
-                        result["candidateDeleted"] = True
-                        try:
-                            dst.unlink()
-                        except OSError:
-                            result["candidateDeleted"] = False
-            # 易模块专项闸门（2026-09-23 新增）：IDE 会强制「内部模块名 = 文件名」。
-            # 名字一旦与宿主工程里原有的不同，挂在旧名字下的类/公开命令全部失联，
-            # 编译期 IDE 直接 0xc0000005 崩溃（连报错都没有）。这种事故只看产物
-            # 是看不出来的，所以在这里主动暴露。
-            if dst.suffix.lower() == ".ec":
-                inner = ec_internal_name(dst)
+
+            if result["ok"] and candidate.suffix.lower() == ".ec":
+                inner = ec_internal_name(candidate)
                 if inner:
                     result["moduleName"] = inner
                     want = dst.stem
@@ -987,62 +1327,116 @@ def main() -> int:
                             "编译期 IDE 会直接崩溃（0xc0000005，无任何报错）。"
                             "请把产物重命名为 %s.ec，或让工程名与目标模块名一致后重编译。"
                             % (inner, want, inner, inner))
-                # ★ 交付门禁（--ecom-validate 默认开启）：编译成功 ≠ 可以交付。
-                #   门禁1 头 = CNWTEPRG；门禁3 反向抽取无 [错误] 且退出码 0 +
-                #   --guard 关键语句全命中。不过 ⇒ 删掉候选，绝不让坏模块流到部署位。
                 if args.ecom_validate:
-                    gate = validate_ec(dst, tool, args.guard, work)
+                    try:
+                        gate = validate_ec(candidate, tool, args.guard, work)
+                    except SystemExit as exc:
+                        raise EcompileAbort(EXIT_COMPILE, str(exc)) from exc
                     result["gate"] = {k: v for k, v in gate.items() if k != "ok"}
-                    if not gate["ok"]:
+                    if not gate.get("ok"):
                         result["ok"] = False
-                        result["error"] = gate["error"]
-                        result["candidateDeleted"] = True
-                        try:
-                            dst.unlink()
-                        except OSError:
-                            result["candidateDeleted"] = False
-        else:
-            dlg = d.get("dialogBlocked") or {}
-            if dlg.get("msg") or dlg.get("title"):
-                result["error"] = ("编译被错误弹窗阻断（status=%s）：%s %s" % (
-                    d.get("status"), dlg.get("title") or "",
-                    dlg.get("msg") or "")).strip()
-            else:
-                result["error"] = "编译未产出（status=%s）" % d.get("status")
+                        result["error"] = str(gate.get("error") or "易模块交付门禁未过")
+
+            if not result["ok"]:
+                try:
+                    candidate.unlink()
+                    result["candidateDeleted"] = True
+                except OSError:
+                    result["candidateDeleted"] = False
+                    add_warning("未能清理失败候选: %s" % candidate)
+                raise EcompileAbort(EXIT_COMPILE, str(result.get("error") or "编译产物门禁未过"))
+
+            # 所有门禁通过后才原子替换；此前 dst 原文件一直保留。
+            try:
+                os.replace(candidate, dst)
+            except OSError as exc:
+                raise EcompileAbort(
+                    EXIT_COMPILE,
+                    "所有门禁通过但无法替换最终产物 %s: %s" % (dst, exc)) from exc
+            result["output"] = str(dst)
+            result["outputSize"] = dst.stat().st_size
+            result["ok"] = True
+
+    except EcompileAbort as exc:
+        result["ok"] = False
+        result["error"] = str(exc)
+        caught_code = exc.code
+    except KeyboardInterrupt:
+        result["ok"] = False
+        result["error"] = "用户中断（KeyboardInterrupt）"
+        caught_code = 130
+    except SystemExit as exc:
+        result["ok"] = False
+        result["error"] = str(exc)
+        caught_code = EXIT_ENV
+    except Exception as exc:                               # noqa: BLE001
+        result["ok"] = False
+        result["error"] = "未预期错误: %s: %s" % (type(exc).__name__, exc)
+        caught_code = EXIT_COMPILE
     finally:
-        # 清掉本次编译在输出目录里新产生的 RCX*.tmp（0 字节占位，纯污染）。
-        if dst is not None and dst.parent.is_dir():
-            for p in dst.parent.glob("RCX*.tmp"):
+        # 只删本次确实创建过的生效 .e；绝不按通配符删除用户原文件。
+        for p in list(generated):
+            key = _identity(p)
+            if key not in created_paths:
+                continue
+            try:
+                if os.path.lexists(p):
+                    p.unlink()
+                created_paths.discard(key)
+            except OSError as exc:
+                add_warning("未能清理本次生效 .e %s: %s" % (p, exc))
+
+        if candidate_dir is not None:
+            try:
+                shutil.rmtree(candidate_dir, ignore_errors=False)
+            except OSError as exc:
+                add_warning("未能清理编译候选目录 %s: %s" % (candidate_dir, exc))
+
+        if output_dir is not None and output_dir.is_dir():
+            for p in output_dir.glob("RCX*.tmp"):
                 if p.name not in rcx_before:
                     try:
                         p.unlink()
                         result.setdefault("tempFilesRemoved", []).append(p.name)
                     except OSError:
                         pass
-        # --check 的保存框只需要一个可填路径，绝不能把这个占位产物留在
-        # 保留的失败现场里；真正需要回看的内容是面板/事件日志。
-        if check_out_made and expect_out:
-            try:
-                Path(expect_out).unlink(missing_ok=True)
-            except OSError:
-                result.setdefault("cleanupWarning", []).append(
-                    "未能清理 --check 占位产物: %s" % expect_out)
-        # 保留判据 = 「确实产生过值得回看的日志」**且**本次不成功：
-        #   * 成功（ok）           → 日志无回看价值，删
-        #   * 早早失败（没跑到 elaunch，没有 logFile）→ 原因已经在 result["error"] 里，
-        #     目录里没有额外信息，删（否则会留下一个「JSON 里查不到路径」的孤儿目录）
-        #   * 失败且跑到了 elaunch → 保留，并把 workdir 写进结果
-        # 顺带修掉一个老毛病：只要带 --check 就一律保留工作目录，导致 (a) 成功也留、
-        # (b) 真编译失败时 JSON 里的 logFile/logUtf8 指向已被删掉的路径。
+
+        if created_output_dirs and not result.get("ok"):
+            for p, exc in remove_created_directories(created_output_dirs):
+                add_warning("未能清理本次新建的输出目录 %s: %s" % (p, exc))
+
         keep = bool(result.get("logFile")) and not result.get("ok")
-        if not args.workdir:
-            if keep:
+        if work is not None:
+            if args.workdir:
+                result["workdir"] = str(work)
+            elif keep:
                 result["workdir"] = str(work)
             else:
-                shutil.rmtree(work, ignore_errors=True)
-            # 每次调用都顺手清历史堆积（保留最新 KEEP_WORKDIRS 个）。
-            # 刚保留的 work 是最新的，必然在保留集里。
-            prune_workdirs()
+                try:
+                    shutil.rmtree(work, ignore_errors=False)
+                except OSError as exc:
+                    add_warning("未能清理工作目录 %s: %s" % (work, exc))
+                try:
+                    prune_workdirs()
+                except Exception as exc:                   # noqa: BLE001
+                    add_warning("清理历史工作目录失败: %s" % exc)
+
+        result["generatedArtifacts"] = [str(p) for p in generated]
+        result["generatedArtifactsCreated"] = [str(p) for p in created_artifact_paths]
+        # 候选目录/文件已由唯一目录隔离清理；保留明确状态供调用方判断。
+        if candidate is not None and os.path.lexists(candidate) and not result.get("ok"):
+            try:
+                candidate.unlink()
+                result["candidateDeleted"] = True
+            except OSError:
+                add_warning("未能清理候选产物: %s" % candidate)
+        result["outputPreserved"] = bool(old_dst_existed and not result.get("ok") and dst)
+        result["cleanupWarning"] = list(cleanup_warnings)
+
+    if caught_code is None:
+        caught_code = EXIT_OK if result.get("ok") else EXIT_COMPILE
+    exit_code = caught_code
+    result["exitCode"] = exit_code
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
@@ -1062,7 +1456,7 @@ def main() -> int:
                 out("  IDE 弹窗: %s %s" % (dlg.get("title") or "", dlg.get("msg")))
             if result.get("logUtf8"):
                 out("  完整面板日志（UTF-8 视图）: %s" % result["logUtf8"])
-    return EXIT_OK if result.get("ok") else EXIT_COMPILE
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import etool  # noqa: E402
@@ -187,28 +188,107 @@ def w_gbk(rel, text, root):
     print(f'  {rel:40s} {len(data):6d}B  (GBK)')
 
 
-def read_prj(p):
-    """按 GBK 优先读项目文件（兼容历史上被写成 UTF-8 的文件）。"""
-    raw = open(p, 'rb').read()
-    for enc in ('gbk', 'utf-8-sig'):
+def read_prj_strict(p):
+    """读取并解析 qtprj；无法解析时抛 ValueError（供安全门禁 fail closed）。"""
+    with open(p, 'rb') as f:
+        raw = f.read()
+    last = None
+    for enc in ('utf-8-sig', 'gbk'):
         try:
-            return json.loads(raw.decode(enc))
-        except Exception:
+            data = json.loads(raw.decode(enc))
+        except Exception as exc:
+            last = exc
             continue
-    return {}
+        if not isinstance(data, dict):
+            raise ValueError('根节点不是 JSON 对象')
+        return data
+    raise ValueError(str(last or '未知编码/JSON 错误'))
+
+
+def read_prj(p):
+    """按 UTF-8 优先读项目文件（兼容历史 GBK 与 BOM/无 BOM UTF-8）。"""
+    try:
+        return read_prj_strict(p)
+    except (OSError, ValueError):
+        return {}
+
+
+def project_node_error(p):
+    """拒绝符号链接/悬空链接/目录等异常项目文件节点，绝不穿透写入外部。"""
+    if os.path.islink(p):
+        if os.path.exists(p):
+            return f'{p} 是符号链接；为避免改写链接目标，已拒绝操作'
+        return f'{p} 是悬空符号链接；为避免创建链接目标，已拒绝操作'
+    if os.path.lexists(p) and not os.path.isfile(p):
+        return f'{p} 不是普通文件；为避免覆盖异常节点，已拒绝操作'
+    return None
+
+
+def unsafe_project_source(root):
+    """检查已有 qtprj 是否会把生成物指向项目外的 .e。
+
+    返回 None 表示安全；否则返回可直接展示给用户的失败原因。mkproj 的
+    t2e 产物固定是 <root>/代码.e，因此已有 Source 只要不是项目内的
+    代码.e，就绝不能再补写配置或覆盖 qtprj。
+    """
+    p = os.path.join(root, PRJ_NAME)
+    node_error = project_node_error(p)
+    if node_error:
+        return node_error
+    if not os.path.lexists(p):
+        return None
+    try:
+        cur = read_prj_strict(p)
+    except (OSError, ValueError) as exc:
+        return (f'已有 {PRJ_NAME} 无法安全解析（{exc}）。为避免把 Source 写错，'
+                '已拒绝修改；请先修复或删除该文件')
+    if 'Source' not in cur:
+        return None
+    raw = cur.get('Source')
+    if not isinstance(raw, str) or not raw.strip():
+        return f'已有 {PRJ_NAME} 的 Source 不是非空字符串：{raw!r}'
+    src = os.path.normpath(raw.strip().replace('/', os.sep).replace('\\', os.sep))
+    if os.path.isabs(src) or src != '代码.e':
+        return (f'已有 {PRJ_NAME} 的 Source={raw!r} 不是项目内的 代码.e。'
+                'mkproj 只会生成 <项目>/代码.e，不能安全改写外部源码；'
+                '外部 .e 请用 QAQ-ETool t2e，并让输出 .e 与原始 .e 同级，'
+                '再把该 .e 回填到原工程')
+    return None
 
 
 def write_prj(root):
     """写 项目.qtprj：保留已有的全部键值（含本脚本不认识的），只补齐缺失的基本键。
 
-    格式：**GBK、无 BOM、CRLF**（见 w_gbk 的说明）。
+    格式：**GBK、无 BOM、CRLF**（见 w_gbk 的说明）。先写同级唯一候选再原子替换，
+    且绝不穿透符号链接；异常节点原样保留。
     """
     p = os.path.join(root, PRJ_NAME)
-    cur = read_prj(p) if os.path.exists(p) else {}
+    node_error = project_node_error(p)
+    if node_error:
+        raise ValueError(node_error)
+    cur = read_prj(p) if os.path.lexists(p) else {}
     merged = dict(prj_dict())
     merged.update(cur if isinstance(cur, dict) else {})
     merged = dict(sorted(merged.items()))
-    w_gbk(PRJ_NAME, json.dumps(merged, ensure_ascii=False, indent=4) + '\n', root)
+    text = json.dumps(merged, ensure_ascii=False, indent=4) + '\n'
+    data = text.replace('\r\n', '\n').replace('\n', '\r\n').encode('gbk', 'replace')
+    candidate = os.path.join(root, '.' + PRJ_NAME + '.mkproj-' + uuid.uuid4().hex + '.tmp')
+    installed = False
+    try:
+        with open(candidate, 'xb') as f:
+            f.write(data)
+        node_error = project_node_error(p)
+        if node_error:
+            raise ValueError(node_error)
+        os.replace(candidate, p)
+        installed = True
+    finally:
+        if not installed and os.path.lexists(candidate):
+            try:
+                os.remove(candidate)
+            except OSError:
+                pass
+    print(f'  {PRJ_NAME:40s} {len(data):6d}B  (GBK)')
     return len(merged)
 
 
@@ -220,7 +300,8 @@ def scan_libs(src_dir):
         for f in fn:
             if not f.endswith('.e.txt'):
                 continue
-            txt = open(os.path.join(dp, f), 'rb').read().decode('utf-8', 'replace')
+            with open(os.path.join(dp, f), 'rb') as fh:
+                txt = fh.read().decode('utf-8', 'replace')
             for ln in txt.splitlines():
                 s = ln.strip()
                 if s.startswith('.支持库'):
@@ -293,7 +374,16 @@ def main():
     root = os.path.abspath(a.root)
 
     print(f'项目目录: {root}')
+    unsafe = unsafe_project_source(root)
+    if unsafe:
+        print(f'!! {unsafe}')
+        return 1
     os.makedirs(root, exist_ok=True)
+
+    out_e = os.path.join(root, '代码.e')
+    if os.path.lexists(out_e) and not a.keep:
+        print(f'!! 已有 {out_e}，拒绝覆盖；若要保留它并用现有源码重建项目，请加 --keep')
+        return 1
 
     code_dir = os.path.join(root, '代码')
     has_code = os.path.isdir(code_dir) and any(
@@ -315,22 +405,51 @@ def main():
     print(f'  支持库: {[l["Key"] for l in libs]}')
 
     tool = None if a.no_build else etool.find()
-    if tool:
-        out_e = os.path.join(root, '代码.e')
-        print(f'\n生成 .e -> {out_e}（QAQ-ETool: {tool}）')
-        r = etool.run(tool, 't2e', root, out_e)
-        errs = r.fatal + r.errors
-        # 交付红线：有 [错误] 或退出码 2（绑定失败的语句被写成「未验证代码」）都算失败，
-        # 即使 .e 已经产出 —— 那样的 .e 在 IDE 里跑不对。
-        good = r.ok and r.rc == 0 and not r.errors
-        print(f'  {"成功" if good else "失败"}，[错误] {len(r.errors)} 条（rc={r.rc}）'
-              + (f'（{r.info()}）' if r.info() else ''))
-        for e in errs[:8]:
-            print('   ', e)
-        if not good:
-            if r.ok:
-                print('  !! .e 虽已产出，但含 [错误] / 未验证代码，不可交付；按上面的行号改源码后重跑')
+    if tool and os.path.lexists(out_e):
+        # --keep 保留已有代码.e；绝不把文本工程重新打回并覆盖它。
+        print(f'\n保留已有 {out_e}（--keep；不重新生成）')
+    elif tool:
+        # 先写同级候选，成功后原子改名；失败只清理候选，不留半成品 代码.e。
+        # 候选也必须与源 .e 同级：t2e 才能解析工程依赖的同级 .ec。
+        for _ in range(10000):
+            candidate_e = os.path.join(
+                root, '代码.mkproj-%s.e' % uuid.uuid4().hex)
+            if not os.path.lexists(candidate_e):
+                break
+        else:
+            print('!! 无法为 t2e 候选分配不冲突的文件名')
             return 1
+        installed = False
+        try:
+            print(f'\n生成 .e -> {candidate_e}（同级候选；QAQ-ETool: {tool}）')
+            r = etool.run(tool, 't2e', root, candidate_e)
+            errs = r.fatal + r.errors
+            good = r.ok and r.rc == 0 and not r.errors and os.path.isfile(candidate_e)
+            print(f'  {"成功" if good else "失败"}，[错误] {len(r.errors)} 条（rc={r.rc}）'
+                  + (f'（{r.info()}）' if r.info() else ''))
+            for e in errs[:8]:
+                print('   ', e)
+            if not good:
+                if r.ok:
+                    print('  !! .e 虽已产出，但含 [错误] / 未验证代码，不可交付；按上面的行号改源码后重跑')
+                return 1
+            if os.path.lexists(out_e):
+                print(f'!! 生成期间 {out_e} 被其他进程创建，拒绝覆盖')
+                return 1
+            try:
+                os.rename(candidate_e, out_e)
+            except OSError as exc:
+                print(f'!! 无法写入 {out_e}: {exc}')
+                return 1
+            installed = True
+            print(f'  产物: {out_e}')
+        finally:
+            # 任何异常/提前返回都只清理本次候选；out_e 由上面的 lexists 门禁保护。
+            if not installed and os.path.lexists(candidate_e):
+                try:
+                    os.remove(candidate_e)
+                except OSError:
+                    pass
 
         # 实测结论（用户用易语言 IDE 验证过，2026-09-20）：t2e 产物里变量记录的
         # flags bit3 **不能清** —— 清掉之后 IDE 直接打不开该 .e；原样交付则能打开
@@ -356,7 +475,11 @@ def main():
         print('!! ' + etool.NOT_FOUND)
         return 2
 
-    n = write_prj(root)
+    try:
+        n = write_prj(root)
+    except (OSError, ValueError) as exc:
+        print(f'!! 无法安全写入 {PRJ_NAME}: {exc}')
+        return 1
     print(f'{PRJ_NAME}: {n} 个键')
     return 0
 

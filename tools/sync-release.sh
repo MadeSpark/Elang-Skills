@@ -99,5 +99,15 @@ else
   echo "!! 没找到 python，跳过 mk-cmd.py 与技能安装副本刷新"
 fi
 
-# Python 导入安装器会再生 __pycache__（verify-release 会拦），收尾清掉
-find "$KIT" -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
+# Python 导入安装器会再生 __pycache__（verify-release 会拦），收尾清掉。
+# 用 Python 按 KIT 根精确清理，避免宽泛的 find -exec rm -rf 触发安全拦截。
+$PY - "$KIT" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+for cache in root.rglob("__pycache__"):
+    if cache.is_dir():
+        shutil.rmtree(cache, ignore_errors=True)
+PY

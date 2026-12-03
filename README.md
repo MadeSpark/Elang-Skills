@@ -7,6 +7,28 @@
 > 让 IDE 的**流程线串线**；`判断` 被当成 switch 用；`寻找文件` 边找边递归导致漏项。
 > 本项目把这些坑全部实测钉死，做成跨工具通用的 Agent Skills。
 
+
+## ⛔ 最高优先级：模块解析目录铁律
+
+> 任何涉及打开、编译、拆包、回写、往返或调试 `.e` 的操作，必须保持模块解析相对于原始源 `.e` 所在目录。任何生效的 `.e` 禁止静默放入隔离的 `%TEMP%` 或任何会破坏同级 `.ec` 解析的位置；否则会出现 **找不到模块**。
+
+规范示例（同名值照此替换）：
+
+- 原始源 `.e`：`C:\a\源码.e`
+- 模块记录路径：`C:\1.ec`
+- 实际同级模块：`C:\a\1.ec`
+- 查找顺序：先精确命中记录路径 `C:\1.ec`；若缺失，再在原始 `.e` 目录 `C:\a` 按 basename `1.ec` 查找
+- 文本工程：`C:\a\源码_解包工程\`
+- 回写产物：`C:\a\源码_new.e`
+
+硬规则：
+
+1. `.e` 输入直接编译/加壳、`t2e` 产物、`_base.e`、`_ai.e`、`_new.e`、`elaunch` 调试的 cwd，全部必须在原始 `.e` 的同级目录；文本工程可在同级解包目录。
+2. `%TEMP%` 只允许放日志、事件、诊断和只读 `.ec` 文本抽取；**不得**放任何会被打开、编译、调试或继续往返的生效 `.e`。
+3. 原始 `.e` 所在目录不可写就直接报错，不得改道到随机 workdir；禁止自动创建源目录。
+4. 不得覆盖原始 `.e`、`_base.e`、`_ai.e` 或已有回写产物；冲突时换不冲突的 `_new_2.e` 等名称。
+5. `ecompile.py`：`.e` 输入自身即原始 `.e`，`--source-e` 只用于文本目录输入；`mkcage.py` 默认输出 `<原名>_ai.e`，显式输出必须同级且不覆盖。
+
 ## 组件
 
 | 组件 | 说明 |
@@ -126,8 +148,8 @@ Releases/Elang-AiTools/skills/elang-ai-coding/assets/导出支持库文档.exe -
 ```
 echeck 流程分支硬门禁（--branch-only，错误级）+ 静态语义检查
   → rtcheck 双次往返收敛自检（格式）
-  → QAQ-ETool t2e 生成 .e（出现 [错误] 或退出码 2 即失败）
-  → ecompile 编译前再强制流程分支门禁（不过不启动编译器）
+  → QAQ-ETool t2e 生成 C:\a\源码_new.e（文本工程固定 C:\a\源码_解包工程；出现 [错误] 或退出码 2 即失败）
+  → ecompile "C:\a\源码_new.e" 编译前再强制流程分支门禁（不过不启动编译器）
   → 易语言 IDE 编译运行验收（终审）
 ```
 
@@ -164,8 +186,8 @@ GBK 控制台下也不再抛 `UnicodeEncodeError`）；外部调用方按 UTF-8 
 
 前置：Windows + 易语言 IDE（用 `ELANG_HOME` 或注册表 `HKCU\Software\FlySky\E\Install` 定位）+ Python 3.9+（QAQ-ETool 由同装的 `qaq-etool-cli` 技能提供）。
 ```bash
-python skills/elang-debug/scripts/mkcage.py   <用户.e> <_ai.e>      # 加壳
-python skills/elang-debug/scripts/elaunch.py  <_ai.e> --json        # 调试运行 + 收日志
+python skills/elang-debug/scripts/mkcage.py   "C:\a\源码.e" "C:\a\源码_ai.e"      # 加壳；默认/显式输出都必须同级且不覆盖
+python skills/elang-debug/scripts/elaunch.py  "C:\a\源码_ai.e" --json        # 调试运行 + 收日志；cwd 固定为 C:\a
 ```
 风险：被调试程序**运行期异常**可能连带打挂 IDE（第三方插件 bug）——因此**每个会话独立进程**、
 以**子进程退出码**判定，异常程序应隔离运行。
